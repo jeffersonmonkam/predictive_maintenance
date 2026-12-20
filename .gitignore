@@ -1,0 +1,14 @@
+# Data (downloaded by the script)
+data/
+
+# Results cache (rebuilt by predictive_maintenance.R)
+results/
+
+# R files
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/
+*.html
+report_code.R

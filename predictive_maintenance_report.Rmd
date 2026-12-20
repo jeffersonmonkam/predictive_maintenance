@@ -1,0 +1,296 @@
+---
+title: "Predicting Machine Failures from Process Measurements"
+subtitle: "HarvardX PH125.9x Data Science Capstone: Choose Your Own Project"
+author: "Jefferson Monkam Tchayo"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+    fig_caption: true
+geometry: margin=1in
+fontsize: 11pt
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE,
+                      fig.align = "center", fig.pos = "H",
+                      fig.width = 6.5, fig.height = 3.6)
+
+for (pkg in c("tidyverse", "scales", "knitr", "kableExtra")) {
+  if (!require(pkg, character.only = TRUE))
+    install.packages(pkg, repos = "http://cran.us.r-project.org")
+}
+library(tidyverse)
+library(scales)
+library(knitr)
+library(kableExtra)
+
+# All results come from predictive_maintenance.R. If they are missing, the
+# script is run first.
+if (!file.exists("results/report_results.rds")) source("predictive_maintenance.R")
+res <- readRDS("results/report_results.rds")
+
+f3  <- function(x) sprintf("%.3f", x)
+pc  <- function(x, d = 1) percent(x, accuracy = 10^-d)
+cv  <- function(m, col) res$cv[[col]][res$cv$model == m]
+tst <- function(m, col) res$test_auc[[col]][res$test_auc$model == m]
+dec <- function(rule, col) res$decisions[[col]][res$decisions$Rule == rule]
+
+win      <- res$winner
+win_lab  <- res$labels[[win]]
+other    <- setdiff(c("rf", "xgb"), win)
+n_train  <- res$split$Machines[1]
+n_test   <- res$split$Machines[2]
+f_train  <- res$split$Failures[1]
+f_test   <- res$split$Failures[2]
+opt_rule <- "Model, cost-optimal threshold"
+def_rule <- "Model, threshold 0.50"
+modes    <- res$eda$modes
+med      <- res$eda$medians
+pw       <- res$eda$power_range
+```
+
+\newpage
+
+# Introduction
+
+In a factory, an unplanned machine breakdown stops production, can damage parts and often costs far more than the repair itself. **Predictive maintenance** tries to avoid this by using sensor readings to spot machines that are likely to fail, so that they can be inspected or serviced before the failure happens. Having worked in industrial maintenance, I chose this topic for my Choose Your Own project.
+
+The data are the **AI4I 2020 Predictive Maintenance Dataset** (Matzka, 2020), published on the UCI Machine Learning Repository. It contains `r comma(res$checks$n_rows)` records of a milling machine. Each record gives the product quality type (low, medium or high), the air and process temperatures, the rotational speed, the torque and the tool wear, and whether the machine failed. Only `r comma(res$checks$n_failures)` records (`r pc(res$checks$n_failures / res$checks$n_rows)`) are failures. Real maintenance data are rarely published, so the authors built a synthetic dataset designed to behave like real industrial data.
+
+**Goal.** Predict whether a machine will fail from its process measurements, and turn the prediction into a maintenance decision: inspect the machine or not.
+
+Because failures are rare, a model that always predicts "no failure" is already `r pc(1 - res$checks$n_failures / res$checks$n_rows)` accurate while missing every breakdown. Models were therefore compared with the **area under the precision-recall curve (PR-AUC)**, and the decision rule was chosen by minimizing a maintenance **cost**.
+
+**Key steps.**
+
+1. Download the data automatically, check them, and remove the columns that reveal the answer.
+2. Split the data into a training set (80%) and a test set (20%), and explore the training set only.
+3. Add three features based on simple mechanics: temperature difference, power and strain.
+4. Compare two logistic regressions, a random forest and XGBoost with 5-fold cross-validation.
+5. Choose the decision threshold that minimizes the cost of missed failures and false alarms.
+6. Evaluate the final model once on the test set.
+
+The final model, a **`r tolower(win_lab)`**, reaches a test PR-AUC of **`r f3(tst(win, "PR-AUC"))`** and detects **`r pc(dec(opt_rule, "Recall"))`** of the failures in the test set with **`r dec(opt_rule, "False alarms")` false alarms**.
+
+# Methods and Analysis
+
+## Data and cleaning
+
+The R script `predictive_maintenance.R` downloads the CSV file from the UCI repository. The data have `r res$checks$n_missing` missing values and `r res$checks$n_duplicates` duplicate records, so no cleaning of values was needed. The columns were renamed to short names, and temperatures are kept in kelvin as in the source.
+
+Two kinds of columns were **removed from the predictors**:
+
+* **Identifiers** (`UDI`, `Product ID`), which carry no physical information.
+* **The five failure-mode flags** (TWF, HDF, PWF, OSF, RNF). They say *how* a machine failed, and the target is 1 when any of them is 1. They are only known after a failure, so giving them to a model would leak the answer. They were kept aside to explore the data and to analyse which failures the final model detects.
+
+The labels are not perfectly consistent with the flags: `r res$checks$fail_no_mode` records are labelled as failures without any failure mode, and `r res$checks$mode_no_fail` records have a failure flag (almost all "random failures") but are not labelled as failures. The target `Machine failure` was used as given.
+
+## Train/test split
+
+The data were split into a training set (`r comma(n_train)` records) and a test set (`r comma(n_test)` records) with `caret::createDataPartition`, stratified on the target so that both sets have the same failure rate (Table 1). With only `r f_test` failures in the test set, a smaller test set would make the results too noisy; a larger one would leave fewer failures to learn from. Everything below, including exploration, tuning and threshold selection, uses the training set only.
+
+```{r split-table}
+res$split %>%
+  mutate(Machines = comma(Machines), Rate = pc(Rate, 2)) %>%
+  rename(Records = Machines, `Failure rate` = Rate) %>%
+  kable(format = "latex", booktabs = TRUE, caption = "Stratified 80/20 split") %>%
+  kable_styling(latex_options = c("striped", "HOLD_position"))
+```
+
+## Engineered features
+
+Three features were added. Each is a fixed physical formula applied to every record, with no parameter estimated from the data, so it cannot leak information from the test set:
+
+* **Temperature difference** `temp_diff` = process temperature $-$ air temperature (K). A small difference means the process cannot shed its heat well.
+* **Power** `power` = torque $\times$ angular speed $= \tau \cdot 2\pi n / 60$ (W), where $n$ is the speed in rpm. A machine running at too little or too much power is under stress.
+* **Strain** `strain` = tool wear $\times$ torque (min$\cdot$Nm). A worn tool under high torque is more likely to break.
+
+## Data exploration
+
+```{r fig-modes, fig.cap="Failure modes of the machines labelled as failures (training set)", fig.height=3}
+print(res$figures$modes)
+```
+
+Figure 1 shows why failures happen. Heat dissipation (`r modes$Count[modes$Mode == "HDF"]` cases), overstrain (`r modes$Count[modes$Mode == "OSF"]`) and power failures (`r modes$Count[modes$Mode == "PWF"]`) dominate. Tool wear failures (`r modes$Count[modes$Mode == "TWF"]`) are less common, and only `r modes$Count[modes$Mode == "RNF"]` labelled failure is purely random. A machine can fail for several reasons at once, which is why these counts add up to more than the `r f_train` failures in the training set.
+
+```{r fig-type, fig.cap="Failure rate by product quality type (training set)", fig.height=3}
+print(res$figures$type)
+```
+
+Low-quality products fail more often (`r pc(res$eda$by_type$Rate[1])`) than medium (`r pc(res$eda$by_type$Rate[2])`) and high-quality ones (`r pc(res$eda$by_type$Rate[3])`, Figure 2). The type therefore carries some signal, but the differences are small compared with those below.
+
+```{r fig-power, fig.cap="Rotational speed against torque. The dashed curves are constant power of 3,500 W and 9,000 W", fig.height=3.8}
+print(res$figures$power)
+```
+
+Speed and torque are strongly linked: the faster the machine turns, the lower the torque (Figure 3). Failures gather at the two ends of this curve, at low speed with high torque and at very high speed with low torque. Expressed as power, the pattern is clear: every one of the `r pw$Machines[pw$zone == "Above 9,000 W"]` machines running above 9,000 W and every one of the `r pw$Machines[pw$zone == "Below 3,500 W"]` machines running below 3,500 W failed, against `r pc(pw$Rate[pw$zone == "3,500 to 9,000 W"])` between these limits. This relationship is **not linear**: risk is high at both extremes and low in the middle.
+
+```{r fig-wear, fig.cap="Tool wear against torque (training set)", fig.height=3.8}
+print(res$figures$wear)
+```
+
+Failed machines have a median tool wear of `r round(med$tool_wear[med$fail == "Yes"])` minutes against `r round(med$tool_wear[med$fail == "No"])` for the others, and a median torque of `r round(med$torque[med$fail == "Yes"], 1)` Nm against `r round(med$torque[med$fail == "No"], 1)` Nm (Figure 4). Failures concentrate where **both** are high, so their product, the strain, is more informative than either one alone: its median is `r comma(round(med$strain[med$fail == "Yes"]))` min$\cdot$Nm for failures against `r comma(round(med$strain[med$fail == "No"]))` for the others.
+
+```{r fig-temp, fig.cap="Distribution of the temperature difference by outcome (training set)", fig.height=3}
+print(res$figures$temp)
+```
+
+The temperature difference is slightly lower for failed machines (median `r round(med$temp_diff[med$fail == "Yes"], 2)` K against `r round(med$temp_diff[med$fail == "No"], 2)` K, Figure 5), with a cluster of failures at small differences, in line with heat dissipation failures.
+
+**Insights for modeling.** Failures depend on combinations of variables (speed and torque, wear and torque) and on thresholds (too little or too much power). A linear model on the raw measurements will struggle; physical features should help it, and tree-based models, which handle interactions and thresholds on their own, should do best.
+
+## Modeling approach
+
+Four models were compared, all predicting the probability of failure.
+
+**1. Logistic regression on the raw measurements.** It models the log-odds of failure as a linear function of the six measurements, $\log\frac{p}{1-p} = \beta_0 + \beta^\top x$. It is simple and transparent and serves as the baseline.
+
+**2. Logistic regression with physical features.** The same model with the temperature difference, power, a squared power term and strain added. The squared term lets the model express that risk rises when power is either too low or too high.
+
+**3. Random forest** (`ranger`). An average of 500 decision trees, each grown on a bootstrap sample of the records, with a random subset of `mtry` variables considered at each split. Forests find interactions and thresholds automatically. `mtry` $\in \{2, 3, 5\}$ and the minimum node size $\in \{1, 5, 10\}$ were tuned.
+
+**4. XGBoost** (`xgboost`). Gradient-boosted trees: each new tree corrects the errors of the trees before it, with a learning rate $\eta$ that controls the size of each step. Tree depth $\in \{3, 5\}$, $\eta \in \{0.05, 0.1\}$ and the number of trees $\in \{200, 400\}$ were tuned, with row and column subsampling of 0.8.
+
+Models 3 and 4 use all nine variables (the six measurements and the three physical features).
+
+**Cross-validation.** The training set was divided once into 5 stratified folds, and the same folds were used for every model and every setting. Each model was trained 5 times, each time on 4 folds, and predicted the fold it had not seen. This gives one honest prediction for each of the `r comma(n_train)` training records, from which the PR-AUC was computed. The setting with the best PR-AUC was kept for each model, and the final model is the one with the best cross-validated PR-AUC.
+
+**Why PR-AUC.** Precision is the share of flagged machines that really fail, and recall is the share of failures that are flagged. The PR-AUC summarizes the precision obtained over all levels of recall. A random model scores about the failure rate (`r f3(res$split$Rate[1])`), so the PR-AUC is much more demanding than the ROC-AUC, which is also reported.
+
+**Decision threshold.** A model outputs a probability; a decision needs a cut-off. In maintenance, a missed failure (an unplanned breakdown) usually costs much more than a false alarm (an unneeded inspection). I assumed a missed failure costs `r res$cost[["fn"]]` times as much as a false alarm:
+
+$$\text{Cost}(t) = `r res$cost[["fn"]]` \times \text{missed failures}(t) + `r res$cost[["fp"]]` \times \text{false alarms}(t)$$
+
+The threshold $t$ that minimizes this cost on the cross-validated predictions was fixed before the test set was used.
+
+# Results
+
+## Cross-validation
+
+```{r cv-table}
+res$cv %>%
+  select(-model) %>%
+  mutate(across(-Model, f3)) %>%
+  kable(format = "latex", booktabs = TRUE,
+        caption = "Five-fold cross-validation results on the training set") %>%
+  kable_styling(latex_options = c("striped", "HOLD_position"))
+```
+
+Table 2 confirms what the exploration suggested:
+
+* The logistic regression on raw measurements reaches a PR-AUC of only `r f3(cv("logit_raw", "CV PR-AUC"))`, although its ROC-AUC (`r f3(cv("logit_raw", "CV ROC-AUC"))`) looks good. ROC-AUC is inflated by the thousands of easy, healthy machines; PR-AUC shows that the model's alarms are often wrong.
+* Adding the physical features raises the PR-AUC to `r f3(cv("logit_eng", "CV PR-AUC"))`. Domain knowledge helps, but a linear model still cannot capture the sharp thresholds seen in Figure 3.
+* The tree models are far better: `r f3(cv("rf", "CV PR-AUC"))` for the random forest and `r f3(cv("xgb", "CV PR-AUC"))` for XGBoost. The best random forest used `mtry` = `r res$rf_best$mtry` and a minimum node size of `r res$rf_best$min_node`; the best XGBoost used a depth of `r res$xgb_best$max_depth`, $\eta$ = `r res$xgb_best$eta` and `r res$xgb_best$nrounds` trees.
+
+The **`r tolower(win_lab)`** had the best cross-validated PR-AUC and was selected as the final model.
+
+```{r fig-threshold, fig.cap="Total cost of the selected model by decision threshold, on the cross-validated predictions", fig.height=3.2}
+print(res$figures$threshold)
+```
+
+The cost-optimal threshold is **`r res$threshold`** (Figure 6). The cost curve is flat over a wide range of thresholds, so the decision is not sensitive to the exact value; it rises sharply only for very low thresholds (too many false alarms) and very high ones (too many missed failures).
+
+## Test set performance
+
+Each model was refitted on the whole training set and evaluated once on the `r comma(n_test)` test records (`r f_test` failures).
+
+```{r test-table}
+res$test_auc %>%
+  select(-model) %>%
+  mutate(`Lift over random` = sprintf("%.1fx", `PR-AUC` / res$split$Rate[2]),
+         across(c(`PR-AUC`, `ROC-AUC`), f3)) %>%
+  kable(format = "latex", booktabs = TRUE, caption = "Performance of the four models on the test set") %>%
+  kable_styling(latex_options = c("striped", "HOLD_position"))
+```
+
+```{r fig-pr, fig.cap="Precision-recall curves of the four models on the test set", fig.height=4.6}
+print(res$figures$pr)
+```
+
+The test results agree with cross-validation (Table 3, Figure 7). The `r tolower(win_lab)` reaches a test PR-AUC of `r f3(tst(win, "PR-AUC"))` (cross-validation: `r f3(cv(win, "CV PR-AUC"))`), and the ranking of the models is unchanged, which suggests that the tuning did not overfit the training data. A bootstrap of the test set (1,000 resamples) gives a 95% interval of `r f3(res$boot_ci[1, "pr_auc"])` to `r f3(res$boot_ci[2, "pr_auc"])` for the PR-AUC. The gap between the random forest and XGBoost (`r f3(tst(win, "PR-AUC") - tst(other, "PR-AUC"))`) is small compared with this interval, so the two tree models should be seen as close.
+
+## Maintenance decisions
+
+```{r decision-table}
+res$decisions %>%
+  mutate(Threshold = if_else(is.na(Threshold), "--", sprintf("%.2f", Threshold)),
+         Precision = if_else(is.na(Precision), "--", pc(Precision)),
+         Recall = pc(Recall), F1 = f3(F1)) %>%
+  kable(format = "latex", booktabs = TRUE,
+        caption = "Maintenance decisions on the test set (cost = 10 x missed failures + false alarms)") %>%
+  kable_styling(latex_options = c("striped", "HOLD_position", "scale_down"))
+```
+
+Table 4 translates the model into decisions. Never inspecting any machine misses all `r f_test` failures (cost `r dec("Never inspect", "Cost")`), and inspecting every machine raises `r comma(dec("Inspect every machine", "False alarms"))` false alarms (cost `r comma(dec("Inspect every machine", "Cost"))`). At its cost-optimal threshold, the model detects `r pc(dec(opt_rule, "Recall"))` of the failures (bootstrap 95% interval: `r pc(res$boot_ci[1, "recall"])` to `r pc(res$boot_ci[2, "recall"])`) with a precision of `r pc(dec(opt_rule, "Precision"))`, for a cost of `r dec(opt_rule, "Cost")`, about `r round(dec("Never inspect", "Cost") / dec(opt_rule, "Cost"), 1)` times lower than never inspecting. `r if (isTRUE(all.equal(dec(opt_rule, "Cost"), dec(def_rule, "Cost")))) "On this test set the default threshold of 0.50 gives exactly the same decisions, which is consistent with the flat cost curve in Figure 6." else paste0("The default threshold of 0.50 gives a cost of ", dec(def_rule, "Cost"), ".")`
+
+## Which failures are detected?
+
+```{r mode-table}
+res$mode_recall %>%
+  filter(Failures > 0) %>%
+  mutate(Recall = pc(Recall, 0)) %>%
+  kable(format = "latex", booktabs = TRUE,
+        caption = "Failures detected by the final model in the test set, by failure mode") %>%
+  kable_styling(latex_options = c("striped", "HOLD_position"))
+```
+
+```{r mode-text}
+mr <- res$mode_recall %>% filter(Failures > 0)
+hi <- mr %>% filter(Recall >= 0.9)
+lo <- mr %>% filter(Recall < 0.5)
+and_list <- function(x) if (length(x) <= 1) x else paste(paste(head(x, -1), collapse = ", "), "and", tail(x, 1))
+hi_text <- if (nrow(hi) > 0) paste0("The model detects ", if (all(hi$Caught == hi$Failures)) "every one of the " else "almost all ", and_list(paste0(tolower(hi$Description), "s")),
+                                     " (", and_list(paste0(hi$Caught, " of ", hi$Failures)), ").") else ""
+lo_text <- if (nrow(lo) > 0) paste0("By contrast, it detects ",
+                                     and_list(paste0(if_else(lo$Caught == 0, "none", paste("only", lo$Caught)), " of the ", lo$Failures, " ", tolower(lo$Description), "s")),
+                                     ". In this dataset, a tool is replaced or fails at a random moment once its wear reaches 200 to 240 minutes, so these failures are close to random among worn tools and cannot be predicted well from a single reading.") else ""
+```
+
+The failure-mode flags, never seen by the models, show where the remaining errors come from (Table 5). `r hi_text` `r lo_text`
+
+## Variable importance
+
+```{r fig-importance, fig.cap=paste0("Variable importance of the final model (", res$importance_method, ")"), fig.height=3.2}
+print(res$figures$importance)
+```
+
+The three physical features rank among the most important variables (Figure 8): `r paste(head(res$importance$Variable, 3), collapse = ", ")` lead the list. The raw temperatures and the quality type matter much less. The model has, in effect, rediscovered the physical mechanisms seen in the exploration, which makes its predictions easier to explain to a maintenance team.
+
+# Conclusion
+
+## Summary
+
+This project predicted machine failures from process measurements in the AI4I 2020 dataset. The exploration showed that failures depend on combinations of variables and on thresholds, especially power outside 3,500 to 9,000 W and high strain. Three features based on simple mechanics were added, and four models were compared with 5-fold cross-validation. The logistic regressions struggled (PR-AUC below `r f3(max(cv("logit_raw", "CV PR-AUC"), cv("logit_eng", "CV PR-AUC")) + 0.0005)`), while the tree models did much better. The final **`r tolower(win_lab)`** reached a test PR-AUC of `r f3(tst(win, "PR-AUC"))` and, with a threshold chosen to minimize maintenance cost, detected `r pc(dec(opt_rule, "Recall"))` of the failures with `r dec(opt_rule, "False alarms")` false alarms.
+
+## Limitations
+
+* **Synthetic data.** The dataset was generated to imitate real machines. Real sensor data are noisier, and the very clear thresholds seen here (for example, every machine above 9,000 W failing) are unlikely to be so sharp in a real plant.
+* **One reading per record.** Each record is a single snapshot. The model cannot use the history of a machine, such as a slow rise in temperature, which is often the best warning sign in practice.
+* **Tool wear failures.** Most tool wear failures are missed. They occur at a random moment among worn tools, so a better answer may be a simple rule (replace tools before 200 minutes) rather than a model.
+* **Assumed costs.** The 10-to-1 cost ratio is an assumption. A real plant should use its own costs for a breakdown and an inspection.
+* **Small number of failures.** The test set has only `r f_test` failures, so the results carry real uncertainty, as the bootstrap intervals show.
+* **Tuning range.** Some of the selected settings lie at the edge of the grids searched (`mtry` = `r res$rf_best$mtry` for the forest; `r res$xgb_best$nrounds` trees and $\eta$ = `r res$xgb_best$eta` for XGBoost), so slightly better settings may exist.
+
+## Future work
+
+* Apply the same approach to real sensor data with time series, for example the NASA turbofan engine dataset, to predict the remaining useful life of a machine.
+* Predict the failure mode itself, so that the maintenance team knows what to check.
+* Combine the model with a fixed tool replacement rule and compare the total cost.
+* Calibrate the predicted probabilities, so that a predicted 30% risk really means 30%.
+
+# References
+
+* Matzka, S. (2020). Explainable Artificial Intelligence for Predictive Maintenance Applications. *2020 Third International Conference on Artificial Intelligence for Industries (AI4I)*.
+* AI4I 2020 Predictive Maintenance Dataset (2020). UCI Machine Learning Repository. https://archive.ics.uci.edu/dataset/601/ai4i+2020+predictive+maintenance+dataset
+* Irizarry, R. A. (2019). *Introduction to Data Science: Data Analysis and Prediction Algorithms with R.* CRC Press. https://rafalab.dfci.harvard.edu/dsbook/
+* Breiman, L. (2001). Random Forests. *Machine Learning*, 45(1), 5-32.
+* Chen, T., & Guestrin, C. (2016). XGBoost: A Scalable Tree Boosting System. *Proceedings of the 22nd ACM SIGKDD Conference*, 785-794.
+* Wright, M. N., & Ziegler, A. (2017). ranger: A Fast Implementation of Random Forests for High Dimensional Data in C++ and R. *Journal of Statistical Software*, 77(1).
+* Saito, T., & Rehmsmeier, M. (2015). The Precision-Recall Plot Is More Informative than the ROC Plot When Evaluating Binary Classifiers on Imbalanced Datasets. *PLoS ONE*, 10(3).
+
+Computed with `r res$r_version` on `r res$run_date`.
